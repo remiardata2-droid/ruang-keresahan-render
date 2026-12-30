@@ -6,30 +6,112 @@ on:
 jobs:
   render:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Clone cartoon-shorts-kit
-        run: git clone https://github.com/WinkLore/cartoon-shorts-kit.git
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Show README
+      - name: Install ffmpeg and unzip
         run: |
-          if [ -f cartoon-shorts-kit/README.md ]; then
-            cat cartoon-shorts-kit/README.md
-          elif [ -f cartoon-shorts-kit/README ]; then
-            cat cartoon-shorts-kit/README
-          else
-            echo "No README found in cartoon-shorts-kit"
-            ls -la cartoon-shorts-kit
+          if ! command -v ffmpeg >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg unzip
           fi
+          ffmpeg -version | head -1
+          node --version
 
-      - name: Upload MP4 artifacts
+      - name: Unzip animation skills and locate blocky example
+        run: |
+          rm -rf extracted
+          mkdir -p extracted output/frames
+          unzip -o ruang-keresahan-animation-skills.zip -d extracted
+          echo "Extracted files (first 200):"
+          find extracted -type f | sort | head -200
+          HTML=$(find extracted -type f -path '*skills/blocky-kampung/examples/tukar-nasib.html' | head -1)
+          if [ -z "$HTML" ]; then HTML=$(find extracted -type f -iname 'tukar-nasib.html' | head -1); fi
+          if [ -z "$HTML" ]; then HTML=$(find extracted -type f -ipath '*blocky-kampung*examples*.html' | head -1); fi
+          if [ -z "$HTML" ]; then HTML=$(find extracted -type f -ipath '*blocky*.html' | head -1); fi
+          if [ -z "$HTML" ]; then echo "No blocky HTML example found"; exit 1; fi
+          echo "Using HTML: $HTML"
+          echo "HTML_FILE=$HTML" >> "$GITHUB_ENV"
+          sed -n '1,120p' "$HTML" || true
+
+      - name: Install Puppeteer
+        run: |
+          npm init -y >/dev/null
+          npm install puppeteer@23
+
+      - name: Render blocky example frames
+        run: |
+          cat > render.mjs <<'EOF'
+          import puppeteer from 'puppeteer';
+          import http from 'node:http';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          const htmlFile = process.argv[2];
+          if (!htmlFile) throw new Error('Missing HTML file argument');
+          const root = path.resolve('extracted');
+          const rel = path.relative(root, path.resolve(htmlFile)).split(path.sep).join('/');
+          const types = {'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.svg':'image/svg+xml','.mp3':'audio/mpeg','.wav':'audio/wav','.mp4':'video/mp4','.woff':'font/woff','.woff2':'font/woff2'};
+          const server = http.createServer((req,res)=>{
+            try {
+              const url = new URL(req.url, 'http://127.0.0.1');
+              let file = path.join(root, decodeURIComponent(url.pathname));
+              if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file,'index.html');
+              if (!file.startsWith(root) || !fs.existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
+              res.writeHead(200, {'Content-Type': types[path.extname(file).toLowerCase()] || 'application/octet-stream'});
+              fs.createReadStream(file).pipe(res);
+            } catch(e) { res.writeHead(500); res.end(String(e)); }
+          });
+          await new Promise(r=>server.listen(0,'127.0.0.1',r));
+          const port = server.address().port;
+          const url = 'http://127.0.0.1:'+port+'/'+rel.split('/').map(encodeURIComponent).join('/');
+          console.log('Serving', url);
+          const browser = await puppeteer.launch({headless:true, args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--autoplay-policy=no-user-gesture-required']});
+          const page = await browser.newPage();
+          page.on('console', m=>console.log('[page]', m.type(), m.text()));
+          page.on('pageerror', e=>console.log('[pageerror]', e.message));
+          await page.setViewport({width:720,height:1280,deviceScaleFactor:1});
+          await page.goto(url,{waitUntil:'networkidle2',timeout:60000}).catch(e=>console.log('goto warning',e.message));
+          await new Promise(r=>setTimeout(r,1500));
+          await page.evaluate(()=>{
+            const els=[...document.querySelectorAll('button,a,[role=button],input[type=button]')];
+            const el=els.find(e=>/play|start|mulai|render|putar/i.test(e.textContent||e.value||''));
+            if(el){ console.log('Clicking', el.textContent||el.value); el.click(); }
+          }).catch(e=>console.log('click warning',e.message));
+          await new Promise(r=>setTimeout(r,500));
+          fs.mkdirSync('output/frames',{recursive:true});
+          const fps=15, seconds=20, total=fps*seconds;
+          const start=Date.now();
+          for(let i=0;i<total;i++){
+            await page.screenshot({path:'output/frames/'+String(i).padStart(4,'0')+'.png'});
+            const wait=start+(i+1)*(1000/fps)-Date.now();
+            if(wait>0) await new Promise(r=>setTimeout(r,wait));
+            if(i%30===0) console.log('frame',i,'/',total);
+          }
+          await browser.close();
+          server.close();
+          console.log('Captured',total,'frames');
+          EOF
+          node render.mjs "$HTML_FILE"
+          ls output/frames | head
+          ls output/frames | wc -l
+
+      - name: Encode vertical MP4 with ffmpeg
+        run: |
+          ffmpeg -y -framerate 15 -i output/frames/%04d.png -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p" -c:v libx264 -preset medium -crf 20 -movflags +faststart output/blocky-tukar-nasib.mp4
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 output/blocky-tukar-nasib.mp4
+          ls -lh output/blocky-tukar-nasib.mp4
+
+      - name: Upload MP4 artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mp4-output
-          path: '**/*.mp4'
-          if-no-files-found: ignore
+          name: blocky-mp4
+          path: output/*.mp4
+          if-no-files-found: warn
