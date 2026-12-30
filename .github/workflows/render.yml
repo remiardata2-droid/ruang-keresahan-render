@@ -1,0 +1,35 @@
+name: Render
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone cartoon-shorts-kit
+        run: git clone https://github.com/WinkLore/cartoon-shorts-kit.git
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Show README
+        run: |
+          if [ -f cartoon-shorts-kit/README.md ]; then
+            cat cartoon-shorts-kit/README.md
+          elif [ -f cartoon-shorts-kit/README ]; then
+            cat cartoon-shorts-kit/README
+          else
+            echo "No README found in cartoon-shorts-kit"
+            ls -la cartoon-shorts-kit
+          fi
+
+      - name: Upload MP4 artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mp4-output
+          path: '**/*.mp4'
+          if-no-files-found: ignore
